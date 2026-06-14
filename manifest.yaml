@@ -1,0 +1,17 @@
+manifestVersion: 1
+name: "@goodcraft/forge"
+version: "2026.06.14.2"
+description: "Laravel Forge — list servers, audit expected sites, idempotently provision sites (create + git with composer=false + deploy script) for git monorepos, and set a site's .env from a vault reference."
+repository: "https://github.com/nathanworking/swamp-forge-provision"
+paths:
+  base: manifest
+models:
+  - forge.ts
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - forge
+  - laravel
+  - provisioning
+  - infrastructure
