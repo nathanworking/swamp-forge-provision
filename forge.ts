@@ -110,6 +110,43 @@ const SslResultSchema = z.object({
   certificateId: z.number().optional(),
 });
 
+/** Result of a deploy call (triggers a Forge deployment). */
+const DeployResultSchema = z.object({
+  fetchedAt: z.iso.datetime(),
+  server: z.number(),
+  domain: z.string(),
+  siteId: z.number(),
+  status: z.enum([
+    "would-deploy",
+    "triggered",
+    "deploying",
+    "finished",
+    "failed",
+  ]),
+  deploymentId: z.number().optional(),
+  commitHash: z.string().optional(),
+  detail: z.string().optional(),
+});
+
+/** Latest deployment log for a site (read-only). */
+const DeployLogSchema = z.object({
+  fetchedAt: z.iso.datetime(),
+  server: z.number(),
+  domain: z.string(),
+  siteId: z.number(),
+  log: z.string(),
+});
+
+/** Non-sensitive result of a setDeployScript call. */
+const DeployScriptResultSchema = z.object({
+  fetchedAt: z.iso.datetime(),
+  server: z.number(),
+  domain: z.string(),
+  siteId: z.number(),
+  status: z.enum(["set", "would-set"]),
+  bytes: z.number(),
+});
+
 /** GET a JSON path from the Forge API, throwing on any non-2xx response. */
 async function forgeGet(
   base: string,
@@ -197,7 +234,7 @@ async function forgePut(
 /** Laravel Forge account model. */
 export const model = {
   type: "@goodcraft/forge",
-  version: "2026.06.14.2",
+  version: "2026.06.14.3",
   globalArguments: GlobalArgsSchema,
   resources: {
     "servers": {
@@ -228,6 +265,24 @@ export const model = {
       description:
         "Outcome of the last installSsl call (LetsEncrypt certificate)",
       schema: SslResultSchema,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "deployResult": {
+      description: "Outcome of the last deploy call",
+      schema: DeployResultSchema,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "deployLog": {
+      description: "Latest deployment log for a site (read-only)",
+      schema: DeployLogSchema,
+      lifetime: "infinite",
+      garbageCollection: 10,
+    },
+    "deployScriptResult": {
+      description: "Outcome of the last setDeployScript call",
+      schema: DeployScriptResultSchema,
       lifetime: "infinite",
       garbageCollection: 10,
     },
@@ -769,6 +824,281 @@ export const model = {
             status,
             active,
             certificateId,
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    deploy: {
+      description:
+        "Trigger a Forge deployment for a site (runs its deploy script) and optionally poll until it finishes. dryRun=true (default) plans without deploying.",
+      arguments: z.object({
+        server: z.number(),
+        domain: z.string().min(1),
+        wait: z.boolean().default(true),
+        dryRun: z.boolean().default(true),
+      }),
+      execute: async (
+        args: {
+          server: number;
+          domain: string;
+          wait: boolean;
+          dryRun: boolean;
+        },
+        context: {
+          globalArgs: GlobalArgs;
+          signal: AbortSignal;
+          logger: {
+            info: (msg: string, props?: Record<string, unknown>) => void;
+          };
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<{ name: string }>;
+        },
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const { apiToken, baseUrl } = context.globalArgs;
+        const sleep = (ms: number) =>
+          new Promise<void>((r) => setTimeout(r, ms));
+
+        const sites = (await forgeGet(
+          baseUrl,
+          apiToken,
+          `/servers/${args.server}/sites`,
+          context.signal,
+        ).then((p) => p.sites)) as ActualSite[] ?? [];
+        const site = sites.find(
+          (s) =>
+            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
+        );
+        if (!site) {
+          throw new Error(`no site ${args.domain} on server ${args.server}`);
+        }
+
+        type Deployment = {
+          id: number;
+          status: string;
+          commit_hash?: string | null;
+        };
+        const latestDeployment = async (): Promise<Deployment | undefined> => {
+          const history = (await forgeGet(
+            baseUrl,
+            apiToken,
+            `/servers/${args.server}/sites/${site.id}/deployment-history`,
+            context.signal,
+          ).then((p) => p.deployments)) as Deployment[] ?? [];
+          return [...history].sort((a, b) => b.id - a.id)[0];
+        };
+
+        let status:
+          | "would-deploy"
+          | "triggered"
+          | "deploying"
+          | "finished"
+          | "failed";
+        let deploymentId: number | undefined;
+        let commitHash: string | undefined;
+        let detail: string | undefined;
+
+        if (args.dryRun) {
+          status = "would-deploy";
+        } else {
+          await forgePost(
+            baseUrl,
+            apiToken,
+            `/servers/${args.server}/sites/${site.id}/deployment/deploy`,
+            {},
+            context.signal,
+          );
+          status = "triggered";
+
+          if (args.wait) {
+            for (let i = 0; i < 60; i++) {
+              await sleep(5000);
+              const d = await latestDeployment();
+              if (d) {
+                deploymentId = d.id;
+                commitHash = d.commit_hash ?? undefined;
+                if (d.status !== "deploying") {
+                  status = d.status === "finished" ? "finished" : "failed";
+                  if (status === "failed") {
+                    detail =
+                      "deploy reported failed — check the Forge deploy log";
+                  }
+                  break;
+                }
+                status = "deploying";
+              }
+            }
+          }
+        }
+
+        context.logger.info("deploy {domain}: {status}", {
+          domain: args.domain,
+          status,
+        });
+
+        const handle = await context.writeResource(
+          "deployResult",
+          `deploy-${args.domain}`,
+          {
+            fetchedAt: new Date().toISOString(),
+            server: args.server,
+            domain: args.domain,
+            siteId: site.id,
+            status,
+            deploymentId,
+            commitHash,
+            detail,
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    deployLog: {
+      description:
+        "Fetch the latest deployment log for a site (read-only) — useful for diagnosing a failed deploy.",
+      arguments: z.object({
+        server: z.number(),
+        domain: z.string().min(1),
+      }),
+      execute: async (
+        args: { server: number; domain: string },
+        context: {
+          globalArgs: GlobalArgs;
+          signal: AbortSignal;
+          logger: {
+            info: (msg: string, props?: Record<string, unknown>) => void;
+          };
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<{ name: string }>;
+        },
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const { apiToken, baseUrl } = context.globalArgs;
+
+        const sites = (await forgeGet(
+          baseUrl,
+          apiToken,
+          `/servers/${args.server}/sites`,
+          context.signal,
+        ).then((p) => p.sites)) as ActualSite[] ?? [];
+        const site = sites.find(
+          (s) =>
+            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
+        );
+        if (!site) {
+          throw new Error(`no site ${args.domain} on server ${args.server}`);
+        }
+
+        // The deploy-log endpoint returns text/plain, not JSON.
+        const res = await fetch(
+          `${baseUrl}/servers/${args.server}/sites/${site.id}/deployment/log`,
+          {
+            headers: {
+              "Authorization": `Bearer ${apiToken}`,
+              "Accept": "text/plain",
+            },
+            signal: context.signal,
+          },
+        );
+        const log = res.ok
+          ? await res.text()
+          : `(failed to fetch deploy log: ${res.status} ${res.statusText})`;
+
+        context.logger.info("deployLog {domain}: {bytes} bytes", {
+          domain: args.domain,
+          bytes: log.length,
+        });
+
+        const handle = await context.writeResource(
+          "deployLog",
+          `deploylog-${args.domain}`,
+          {
+            fetchedAt: new Date().toISOString(),
+            server: args.server,
+            domain: args.domain,
+            siteId: site.id,
+            log,
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    setDeployScript: {
+      description:
+        "Set a site's deployment script (PUT). dryRun=true (default) plans without writing.",
+      arguments: z.object({
+        server: z.number(),
+        domain: z.string().min(1),
+        script: z.string().min(1),
+        dryRun: z.boolean().default(true),
+      }),
+      execute: async (
+        args: {
+          server: number;
+          domain: string;
+          script: string;
+          dryRun: boolean;
+        },
+        context: {
+          globalArgs: GlobalArgs;
+          signal: AbortSignal;
+          logger: {
+            info: (msg: string, props?: Record<string, unknown>) => void;
+          };
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<{ name: string }>;
+        },
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const { apiToken, baseUrl } = context.globalArgs;
+
+        const sites = (await forgeGet(
+          baseUrl,
+          apiToken,
+          `/servers/${args.server}/sites`,
+          context.signal,
+        ).then((p) => p.sites)) as ActualSite[] ?? [];
+        const site = sites.find(
+          (s) =>
+            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
+        );
+        if (!site) {
+          throw new Error(`no site ${args.domain} on server ${args.server}`);
+        }
+
+        const status: "set" | "would-set" = args.dryRun ? "would-set" : "set";
+        if (!args.dryRun) {
+          await forgePut(
+            baseUrl,
+            apiToken,
+            `/servers/${args.server}/sites/${site.id}/deployment/script`,
+            { content: args.script },
+            context.signal,
+          );
+        }
+
+        context.logger.info("setDeployScript {domain}: {status}", {
+          domain: args.domain,
+          status,
+        });
+
+        const handle = await context.writeResource(
+          "deployScriptResult",
+          `deployscript-${args.domain}`,
+          {
+            fetchedAt: new Date().toISOString(),
+            server: args.server,
+            domain: args.domain,
+            siteId: site.id,
+            status,
+            bytes: args.script.length,
           },
         );
         return { dataHandles: [handle] };

@@ -7,8 +7,9 @@ provision sites for a git monorepo** — create the site (`project_type: php`),
 connect git with `composer: false` (a monorepo has no root `composer.json`, so
 the real build belongs in the deploy script), and set the deploy script. It can
 also push a site's `.env` from a vault reference, persisting only key names and a
-byte count — never the secret values, and **install a LetsEncrypt SSL
-certificate** for a site's bare (non-www) domain.
+byte count — never the secret values, **install a LetsEncrypt SSL certificate**
+for a site's bare (non-www) domain, and **manage deployments** — set a site's
+deploy script, trigger a deploy (polling to completion), and read the deploy log.
 
 The Forge API token is supplied through `globalArguments.apiToken`, wired to a
 vault expression at model-creation time — never a literal token.
@@ -43,6 +44,16 @@ swamp model method run forge provisionSite \
 # no redirect. dryRun defaults true; re-run with dryRun=false to request the cert.
 swamp model method run forge installSsl \
   --input server=123 --input domain='app.example.com' --input dryRun=false
+
+# Set a site's deploy script (pass multi-line script via --input-file YAML)
+swamp model method run forge setDeployScript --input-file deploy.yaml
+
+# Trigger a deploy and poll until it finishes (dryRun defaults true)
+swamp model method run forge deploy \
+  --input server=123 --input domain='app.example.com' --input dryRun=false
+
+# Read the latest deploy log (read-only) — handy for diagnosing a failed deploy
+swamp model method run forge deployLog --input server=123 --input domain='app.example.com'
 ```
 
 ## Methods
@@ -59,6 +70,11 @@ swamp model method run forge installSsl \
   domain. Non-www by design (no `www.` entry, no redirect) and idempotent (skips
   when an active cert already covers the domain). `dryRun: true` (default) plans
   without requesting a cert.
+- `setDeployScript` — set a site's deployment script (`dryRun: true` default).
+- `deploy` — trigger a deployment (runs the deploy script) and, with
+  `wait: true` (default), poll the deployment history until it finishes or fails.
+  `dryRun: true` (default) plans without deploying.
+- `deployLog` — fetch the latest deployment log for a site (read-only).
 
 ## How it works
 
