@@ -1,7 +1,7 @@
 manifestVersion: 1
 name: "@goodcraft/forge"
-version: "2026.06.14.3"
-description: "Laravel Forge — list servers, audit and idempotently provision sites for git monorepos, set a site's .env from a vault reference, install LetsEncrypt SSL for the bare (non-www) domain, and manage deployments (set deploy script, deploy with polling, read the deploy log)."
+version: "2026.07.02.4"
+description: "Laravel Forge (API v2, org-scoped) — list servers, audit and idempotently provision sites for git monorepos, set a site's .env from a vault reference, install LetsEncrypt SSL for the bare (non-www) domain, and manage deployments (set deploy script, deploy with polling, read the deploy log)."
 repository: "https://github.com/nathanworking/swamp-forge-provision"
 paths:
   base: manifest

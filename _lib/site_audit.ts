@@ -15,7 +15,7 @@ export interface ExpectedSite {
 
 /** Minimal shape the diff needs from a live Forge site (`GET /servers/{id}/sites`). */
 export interface ActualSite {
-  id: number;
+  id: number | string;
   name: string;
   directory?: string;
   repository?: string | null;
@@ -29,7 +29,7 @@ export interface SiteReadinessItem {
   expectedDirectory: string;
   expectedBranch: string;
   status: "present" | "missing";
-  id?: number;
+  id?: number | string;
   /** When present, whether the live web directory matches what we expect. */
   directoryMatches?: boolean;
   /** When present, whether the live deploy branch matches what we expect. */

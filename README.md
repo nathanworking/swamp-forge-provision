@@ -1,11 +1,12 @@
 # @goodcraft/forge
 
 Automate [Laravel Forge](https://forge.laravel.com) from
-[swamp](https://github.com/swamp-club/swamp). This model wraps the Forge v1 JSON
-API to list servers, audit whether expected sites exist, and **idempotently
-provision sites for a git monorepo** — create the site (`project_type: php`),
-connect git with `composer: false` (a monorepo has no root `composer.json`, so
-the real build belongs in the deploy script), and set the deploy script. It can
+[swamp](https://github.com/swamp-club/swamp). This model wraps the Forge v2
+org-scoped JSON:API to list servers, audit whether expected sites exist, and
+**idempotently provision sites for a git monorepo** — create the site with the
+repository attached in one call (`composer: false` by default; a monorepo has no
+root `composer.json`, so the real build belongs in the deploy script), and set
+the deploy script. It can
 also push a site's `.env` from a vault reference, persisting only key names and a
 byte count — never the secret values, **install a LetsEncrypt SSL certificate**
 for a site's bare (non-www) domain, and **manage deployments** — set a site's
@@ -23,9 +24,11 @@ swamp extension pull @goodcraft/forge
 ## Usage
 
 ```sh
-# Create the model with the token wired to a vault (never inline)
+# Create the model with the token wired to a vault (never inline).
+# `organization` is your Forge org slug — v2 routes are org-scoped.
 swamp model create @goodcraft/forge forge \
-  --global-arg apiToken='${{ vault.get(op-secrets, "Laravel Forge/FORGE_API_TOKEN") }}'
+  --global-arg apiToken='${{ vault.get(op-secrets, "Laravel Forge/FORGE_API_TOKEN") }}' \
+  --global-arg organization='your-org-slug'
 
 # Read-only: list servers (proves the token + snapshots state)
 swamp model method run forge sync
@@ -58,7 +61,7 @@ swamp model method run forge deployLog --input server=123 --input domain='app.ex
 
 ## Methods
 
-- `sync` — list the account's servers (read-only).
+- `sync` — list the organization's servers (read-only).
 - `auditSite` — diff a set of expected sites against live state; `ready=true`
   means every expected site is present.
 - `provisionSite` — create site + connect git (`composer: false`) + set the

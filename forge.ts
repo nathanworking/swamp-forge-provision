@@ -1,11 +1,13 @@
 /**
  * Laravel Forge API integration for swamp.
  *
- * Models a Forge account and exposes operations against the Forge v1 JSON API
- * (https://forge.laravel.com/api/v1). v1 of this model ships a read-only `sync`
- * that lists the account's servers so other models/workflows can reference them
- * via CEL. Provisioning methods (create site, deploy, etc.) come next, built
- * idempotently (detect-then-create-or-skip).
+ * Models a Forge organization and exposes operations against the Forge v2
+ * JSON:API (https://forge.laravel.com/api, docs at
+ * https://forge.laravel.com/docs/api-reference/introduction). All routes are
+ * organization-scoped (`/orgs/{organization}/…`), so the org slug is a
+ * required global argument alongside the token. Responses are JSON:API
+ * (`data[].attributes`) and are flattened before schema parsing; sites are
+ * identified by their JSON:API string id.
  *
  * The API token is supplied through `globalArguments.apiToken`, wired to a vault
  * expression at model-creation time — never a literal token.
@@ -22,25 +24,30 @@ import {
 const GlobalArgsSchema = z.object({
   /** Forge API bearer token. Supply via a vault expression, never inline. */
   apiToken: z.string().min(1).meta({ sensitive: true }),
+  /** Organization slug (v2 routes are org-scoped), e.g. "goodcraft". */
+  organization: z.string().min(1),
   /** API base URL (override only for testing/proxies). */
-  baseUrl: z.string().default("https://forge.laravel.com/api/v1"),
+  baseUrl: z.string().default("https://forge.laravel.com/api"),
 });
 
 type GlobalArgs = z.infer<typeof GlobalArgsSchema>;
 
-/** A single server as returned by `GET /servers`. */
+/** Site/server ids: numeric in v1, JSON:API strings in v2 — accept both. */
+const IdSchema = z.union([z.string(), z.number()]);
+type Id = z.infer<typeof IdSchema>;
+
+/** A single server (flattened from `GET /orgs/{org}/servers` JSON:API). */
 const ServerSchema = z.object({
-  id: z.number(),
+  id: IdSchema,
   name: z.string(),
   region: z.string().default(""),
   ip_address: z.string().default(""),
   php_version: z.string().default(""),
   provider: z.string().default(""),
   size: z.string().default(""),
-  is_ready: z.boolean().default(false),
 }).passthrough();
 
-/** Snapshot of every server in the account at sync time. */
+/** Snapshot of every server in the organization at sync time. */
 const ServersResourceSchema = z.object({
   count: z.number(),
   fetchedAt: z.iso.datetime(),
@@ -54,7 +61,7 @@ const SiteReadinessItemSchema = z.object({
   expectedDirectory: z.string(),
   expectedBranch: z.string(),
   status: z.enum(["present", "missing"]),
-  id: z.number().optional(),
+  id: IdSchema.optional(),
   directoryMatches: z.boolean().optional(),
   branchMatches: z.boolean().optional(),
   drift: z.array(z.string()).optional(),
@@ -73,7 +80,7 @@ const ProvisionActionSchema = z.object({
   server: z.number(),
   domain: z.string(),
   site: z.enum(["exists", "created", "would-create", "error"]),
-  siteId: z.number().optional(),
+  siteId: IdSchema.optional(),
   git: z.enum(["connected", "already", "would-connect", "error", "skipped"])
     .optional(),
   script: z.enum(["set", "would-set", "error", "skipped"]).optional(),
@@ -92,7 +99,7 @@ const EnvResultSchema = z.object({
   fetchedAt: z.iso.datetime(),
   server: z.number(),
   domain: z.string(),
-  siteId: z.number(),
+  siteId: IdSchema,
   bytes: z.number(),
   keys: z.array(z.string()),
   status: z.enum(["set", "unchanged"]),
@@ -103,11 +110,11 @@ const SslResultSchema = z.object({
   fetchedAt: z.iso.datetime(),
   server: z.number(),
   domain: z.string(),
-  siteId: z.number(),
+  siteId: IdSchema,
   domains: z.array(z.string()),
   status: z.enum(["active", "installed", "exists", "would-install", "pending"]),
   active: z.boolean(),
-  certificateId: z.number().optional(),
+  certificateId: IdSchema.optional(),
 });
 
 /** Result of a deploy call (triggers a Forge deployment). */
@@ -115,7 +122,7 @@ const DeployResultSchema = z.object({
   fetchedAt: z.iso.datetime(),
   server: z.number(),
   domain: z.string(),
-  siteId: z.number(),
+  siteId: IdSchema,
   status: z.enum([
     "would-deploy",
     "triggered",
@@ -123,7 +130,7 @@ const DeployResultSchema = z.object({
     "finished",
     "failed",
   ]),
-  deploymentId: z.number().optional(),
+  deploymentId: IdSchema.optional(),
   commitHash: z.string().optional(),
   detail: z.string().optional(),
 });
@@ -133,7 +140,7 @@ const DeployLogSchema = z.object({
   fetchedAt: z.iso.datetime(),
   server: z.number(),
   domain: z.string(),
-  siteId: z.number(),
+  siteId: IdSchema,
   log: z.string(),
 });
 
@@ -142,59 +149,49 @@ const DeployScriptResultSchema = z.object({
   fetchedAt: z.iso.datetime(),
   server: z.number(),
   domain: z.string(),
-  siteId: z.number(),
+  siteId: IdSchema,
   status: z.enum(["set", "would-set"]),
   bytes: z.number(),
 });
 
-/** GET a JSON path from the Forge API, throwing on any non-2xx response. */
-async function forgeGet(
-  base: string,
-  token: string,
-  path: string,
-  signal: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const res = await fetch(`${base}${path}`, {
-    method: "GET",
-    headers: {
-      "Authorization": `Bearer ${token}`,
-      "Accept": "application/json",
-    },
-    signal,
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(
-      `Forge GET ${path} failed: ${res.status} ${res.statusText} — ${
-        body.slice(0, 200)
-      }`,
-    );
-  }
-  return await res.json() as Record<string, unknown>;
+// ---------------------------------------------------------------------------
+// v2 JSON:API transport
+// ---------------------------------------------------------------------------
+
+/** A JSON:API resource object as returned by the Forge v2 API. */
+interface JsonApiItem {
+  id?: string;
+  type?: string;
+  attributes?: Record<string, unknown>;
 }
 
-/** POST a JSON body to the Forge API, throwing on any non-2xx response. */
-async function forgePost(
+/** Flatten `{id, attributes}` into one record; JSON:API `id` wins. */
+function flatten(item: JsonApiItem): Record<string, unknown> {
+  return { ...(item.attributes ?? {}), id: item.id ?? item.attributes?.id };
+}
+
+async function request(
   base: string,
   token: string,
+  method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
-  body: Record<string, unknown>,
   signal: AbortSignal,
+  body?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const res = await fetch(`${base}${path}`, {
-    method: "POST",
+    method,
     headers: {
       "Authorization": `Bearer ${token}`,
       "Accept": "application/json",
-      "Content-Type": "application/json",
+      ...(body ? { "Content-Type": "application/json" } : {}),
     },
-    body: JSON.stringify(body),
+    body: body ? JSON.stringify(body) : undefined,
     signal,
   });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(
-      `Forge POST ${path} failed: ${res.status} ${res.statusText} — ${
+      `Forge ${method} ${path} failed: ${res.status} ${res.statusText} — ${
         text.slice(0, 300)
       }`,
     );
@@ -202,43 +199,111 @@ async function forgePost(
   return await res.json().catch(() => ({})) as Record<string, unknown>;
 }
 
-/** PUT a JSON body to the Forge API, throwing on any non-2xx response. */
-async function forgePut(
-  base: string,
-  token: string,
-  path: string,
-  body: Record<string, unknown>,
-  signal: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const res = await fetch(`${base}${path}`, {
-    method: "PUT",
-    headers: {
-      "Authorization": `Bearer ${token}`,
-      "Accept": "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(
-      `Forge PUT ${path} failed: ${res.status} ${res.statusText} — ${
-        text.slice(0, 300)
-      }`,
-    );
-  }
-  return await res.json().catch(() => ({})) as Record<string, unknown>;
+/** Bound helpers for one org — every v2 route hangs off `/orgs/{slug}`. */
+function forgeClient(globalArgs: GlobalArgs, signal: AbortSignal) {
+  const { apiToken, baseUrl, organization } = globalArgs;
+  const orgBase = `/orgs/${encodeURIComponent(organization)}`;
+
+  const get = (path: string) =>
+    request(baseUrl, apiToken, "GET", `${orgBase}${path}`, signal);
+  const post = (path: string, body: Record<string, unknown>) =>
+    request(baseUrl, apiToken, "POST", `${orgBase}${path}`, signal, body);
+  const put = (path: string, body: Record<string, unknown>) =>
+    request(baseUrl, apiToken, "PUT", `${orgBase}${path}`, signal, body);
+
+  /** GET a paginated JSON:API collection, following `meta.next_cursor`. */
+  const listAll = async (path: string): Promise<Record<string, unknown>[]> => {
+    const items: Record<string, unknown>[] = [];
+    let cursor: string | null = null;
+    do {
+      const sep = path.includes("?") ? "&" : "?";
+      // v2 cursor pagination param is `page[cursor]` (bracket-encoded).
+      const page = await get(
+        cursor
+          ? `${path}${sep}page%5Bcursor%5D=${encodeURIComponent(cursor)}`
+          : path,
+      );
+      for (const item of (page.data ?? []) as JsonApiItem[]) {
+        items.push(flatten(item));
+      }
+      cursor = (page.meta as { next_cursor?: string | null })?.next_cursor ??
+        null;
+    } while (cursor);
+    return items;
+  };
+
+  /** GET a single JSON:API resource, flattened. */
+  const getOne = async (path: string): Promise<Record<string, unknown>> => {
+    const payload = await get(path);
+    return flatten((payload.data ?? {}) as JsonApiItem);
+  };
+
+  return { get, post, put, listAll, getOne };
 }
 
-/** Laravel Forge account model. */
+type ForgeClient = ReturnType<typeof forgeClient>;
+
+/** A live v2 site, mapped to the flat shape the audit/diff logic expects. */
+function toActualSite(site: Record<string, unknown>): ActualSite {
+  const repository = site.repository as
+    | { url?: string | null; branch?: string | null }
+    | null
+    | undefined;
+  return {
+    id: site.id as Id,
+    name: String(site.name ?? ""),
+    directory: (site.web_directory as string | undefined) ?? undefined,
+    repository: repository?.url ?? null,
+    repository_branch: repository?.branch ?? null,
+  };
+}
+
+/** List a server's sites in the flat `ActualSite` shape. */
+async function listSites(
+  client: ForgeClient,
+  server: number,
+): Promise<ActualSite[]> {
+  const sites = await client.listAll(`/servers/${server}/sites`);
+  return sites.map(toActualSite);
+}
+
+/** Find a site by domain on a server, throwing when absent. */
+async function findSite(
+  client: ForgeClient,
+  server: number,
+  domain: string,
+): Promise<ActualSite> {
+  const site = (await listSites(client, server)).find(
+    (s) => s.name.trim().toLowerCase() === domain.trim().toLowerCase(),
+  );
+  if (!site) throw new Error(`no site ${domain} on server ${server}`);
+  return site;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Execution context passed by swamp to every method. */
+interface MethodContext {
+  globalArgs: GlobalArgs;
+  signal: AbortSignal;
+  logger: {
+    info: (msg: string, props?: Record<string, unknown>) => void;
+  };
+  writeResource: (
+    specName: string,
+    name: string,
+    data: Record<string, unknown>,
+  ) => Promise<{ name: string }>;
+}
+
+/** Laravel Forge organization model (Forge API v2). */
 export const model = {
   type: "@goodcraft/forge",
-  version: "2026.06.14.3",
+  version: "2026.07.02.4",
   globalArguments: GlobalArgsSchema,
   resources: {
     "servers": {
-      description: "Snapshot of the servers in the Forge account",
+      description: "Snapshot of the servers in the Forge organization",
       schema: ServersResourceSchema,
       lifetime: "infinite",
       garbageCollection: 10,
@@ -289,32 +354,18 @@ export const model = {
   },
   methods: {
     sync: {
-      description: "List all servers in the Forge account (read-only)",
+      description:
+        "List all servers in the Forge organization (read-only, v2 API)",
       arguments: z.object({}),
       execute: async (
         _args: Record<string, never>,
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
+        const client = forgeClient(context.globalArgs, context.signal);
 
-        const payload = await forgeGet(
-          baseUrl,
-          apiToken,
-          "/servers",
-          context.signal,
+        const servers = z.array(ServerSchema).parse(
+          await client.listAll("/servers"),
         );
-        const servers = z.array(ServerSchema).parse(payload.servers ?? []);
 
         context.logger.info("Synced {count} Forge servers", {
           count: servers.length,
@@ -342,31 +393,14 @@ export const model = {
       }),
       execute: async (
         args: { sites: ExpectedSite[] },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
+        const client = forgeClient(context.globalArgs, context.signal);
 
         const serverIds = [...new Set(args.sites.map((s) => s.server))];
         const actualByServer: Record<number, ActualSite[]> = {};
         for (const id of serverIds) {
-          const payload = await forgeGet(
-            baseUrl,
-            apiToken,
-            `/servers/${id}/sites`,
-            context.signal,
-          );
-          actualByServer[id] = (payload.sites ?? []) as ActualSite[];
+          actualByServer[id] = await listSites(client, id);
         }
 
         const readiness = auditSites(args.sites, actualByServer);
@@ -390,10 +424,11 @@ export const model = {
     },
     provisionSite: {
       description:
-        "Idempotently provision sites for a git monorepo: create site (project_type php), connect git with composer=false, and set the deploy script. dryRun=true (default) plans without writing. First deploy is intentionally out of scope (needs .env + DNS); use installSsl for certificates.",
+        "Idempotently provision sites: v2 creates the site with git attached in one call (type laravel, custom domain), then sets the deploy script. composer=false by default (monorepos without a root composer.json). dryRun=true (default) plans without writing. First deploy is out of scope (needs .env + DNS); use installSsl for certificates.",
       arguments: z.object({
         repository: z.string().min(1),
         dryRun: z.boolean().default(true),
+        composer: z.boolean().default(false),
         sites: z.array(z.object({
           server: z.number(),
           domain: z.string(),
@@ -406,6 +441,7 @@ export const model = {
         args: {
           repository: string;
           dryRun: boolean;
+          composer: boolean;
           sites: Array<{
             server: number;
             domain: string;
@@ -414,89 +450,44 @@ export const model = {
             deployScript?: string;
           }>;
         },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
+        const client = forgeClient(context.globalArgs, context.signal);
         const { repository, dryRun } = args;
-        const sleep = (ms: number) =>
-          new Promise<void>((r) => setTimeout(r, ms));
 
-        type SiteObj = {
-          id: number;
-          status?: string;
-          repository?: string | null;
-          repository_branch?: string | null;
-          repository_status?: string | null;
-        };
-        const getSite = async (
+        const waitForInstalled = async (
           server: number,
-          siteId: number,
-        ): Promise<SiteObj> =>
-          (await forgeGet(
-            baseUrl,
-            apiToken,
-            `/servers/${server}/sites/${siteId}`,
-            context.signal,
-          ))
-            .site as SiteObj;
-
-        const waitForStatus = async (server: number, siteId: number) => {
-          for (let i = 0; i < 30; i++) {
-            const s = await getSite(server, siteId);
-            if (s.status === "installed") return s;
-            await sleep(3000);
-          }
-          throw new Error(`site ${siteId} did not reach 'installed' in time`);
-        };
-
-        // Connect git with composer=false (monorepo has no root composer.json),
-        // then verify the repository sticks (a failed clone reverts it to null).
-        const connectGit = async (
-          server: number,
-          siteId: number,
-          branch: string,
-        ) => {
-          await forgePost(
-            baseUrl,
-            apiToken,
-            `/servers/${server}/sites/${siteId}/git`,
-            { provider: "github", repository, branch, composer: false },
-            context.signal,
-          );
-          for (let i = 0; i < 20; i++) {
-            await sleep(3000);
-            const s = await getSite(server, siteId);
-            if (s.repository && s.repository_status === "installed") return;
-            if (!s.repository && i >= 4) {
+          siteId: Id,
+        ): Promise<Record<string, unknown>> => {
+          for (let i = 0; i < 60; i++) {
+            // v2 has no GET for a single site — list and filter by id.
+            const site = (await client.listAll(`/servers/${server}/sites`))
+              .find((s) => String(s.id) === String(siteId));
+            if (!site) {
+              await sleep(5000);
+              continue;
+            }
+            const repo = site.repository as { status?: string | null } | null;
+            if (
+              site.status === "installed" &&
+              (!repo?.status || repo.status === "installed")
+            ) {
+              return site;
+            }
+            if (site.status === "failed" || repo?.status === "failed") {
               throw new Error(
-                "git install reverted (repository cleared) — clone failed",
+                `site ${siteId} install failed (status=${site.status}, repository=${repo?.status})`,
               );
             }
+            await sleep(5000);
           }
-          throw new Error("git install did not settle in time");
+          throw new Error(`site ${siteId} did not reach 'installed' in time`);
         };
 
         const serverIds = [...new Set(args.sites.map((s) => s.server))];
         const existing: Record<number, ActualSite[]> = {};
         for (const id of serverIds) {
-          existing[id] = (await forgeGet(
-            baseUrl,
-            apiToken,
-            `/servers/${id}/sites`,
-            context.signal,
-          )
-            .then((p) => p.sites)) as ActualSite[] ?? [];
+          existing[id] = await listSites(client, id);
         }
 
         const actions: Array<z.infer<typeof ProvisionActionSchema>> = [];
@@ -521,57 +512,48 @@ export const model = {
             continue;
           }
 
-          let stage: "site" | "git" | "script" = "site";
+          let stage: "site" | "script" = "site";
           try {
-            let siteObj: SiteObj | undefined = live
-              ? await getSite(site.server, live.id)
-              : undefined;
-
-            if (!siteObj) {
-              const created = await forgePost(
-                baseUrl,
-                apiToken,
+            if (live) {
+              action.git = live.repository ? "already" : "skipped";
+            } else {
+              // v2 creates the site with the repository attached in one call.
+              const created = await client.post(
                 `/servers/${site.server}/sites`,
                 {
-                  domain: site.domain,
-                  project_type: "php",
-                  directory: site.directory,
+                  type: "laravel",
+                  domain_mode: "custom",
+                  name: site.domain,
+                  www_redirect_type: "none",
+                  allow_wildcard_subdomains: false,
+                  web_directory: site.directory,
                   php_version: "php84",
-                  isolated: false,
+                  is_isolated: false,
+                  zero_downtime_deployments: false,
+                  source_control_provider: "github",
+                  repository,
+                  branch: site.branch,
+                  install_composer_dependencies: args.composer,
                 },
-                context.signal,
               );
-              const newId = (created.site as { id: number }).id;
+              const newId = flatten((created.data ?? {}) as JsonApiItem)
+                .id as Id;
               action.siteId = newId;
-              siteObj = await waitForStatus(site.server, newId);
-            }
-            const siteId = action.siteId!;
-
-            stage = "git";
-            if (
-              siteObj.repository && siteObj.repository_branch === site.branch
-            ) {
-              action.git = "already";
-            } else {
-              await connectGit(site.server, siteId, site.branch);
+              await waitForInstalled(site.server, newId);
               action.git = "connected";
             }
 
             stage = "script";
-            if (site.deployScript) {
-              await forgePut(
-                baseUrl,
-                apiToken,
-                `/servers/${site.server}/sites/${siteId}/deployment/script`,
+            if (site.deployScript && action.siteId !== undefined) {
+              await client.put(
+                `/servers/${site.server}/sites/${action.siteId}/deployments/script`,
                 { content: site.deployScript },
-                context.signal,
               );
               action.script = "set";
             }
           } catch (e) {
             action.detail = e instanceof Error ? e.message : String(e);
             if (stage === "site") action.site = "error";
-            else if (stage === "git") action.git = "error";
             else action.script = "error";
           }
 
@@ -606,58 +588,25 @@ export const model = {
       }),
       execute: async (
         args: { server: number; domain: string; env: string },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
+        const client = forgeClient(context.globalArgs, context.signal);
+        const site = await findSite(client, args.server, args.domain);
 
-        const sites = (await forgeGet(
-          baseUrl,
-          apiToken,
-          `/servers/${args.server}/sites`,
-          context.signal,
-        ).then((p) => p.sites)) as ActualSite[] ?? [];
-        const site = sites.find(
-          (s) =>
-            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
+        // v2 env endpoint is JSON:API — content lives in attributes.content.
+        const current = String(
+          (await client.getOne(
+            `/servers/${args.server}/sites/${site.id}/environment`,
+          )).content ?? "",
         );
-        if (!site) {
-          throw new Error(`no site ${args.domain} on server ${args.server}`);
-        }
-
-        // Raw text GET to compare; the env endpoint returns text/plain, not JSON.
-        const cur = await fetch(
-          `${baseUrl}/servers/${args.server}/sites/${site.id}/env`,
-          {
-            headers: {
-              "Authorization": `Bearer ${apiToken}`,
-              "Accept": "text/plain",
-            },
-            signal: context.signal,
-          },
-        );
-        const current = cur.ok ? await cur.text() : "";
 
         const status: "set" | "unchanged" = current.trim() === args.env.trim()
           ? "unchanged"
           : "set";
         if (status === "set") {
-          await forgePut(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/env`,
-            { content: args.env },
-            context.signal,
+          await client.put(
+            `/servers/${args.server}/sites/${site.id}/environment`,
+            { environment: args.env },
           );
         }
 
@@ -697,7 +646,7 @@ export const model = {
     },
     installSsl: {
       description:
-        "Obtain and install a LetsEncrypt SSL certificate for a site's bare (non-www) domain. Requests the cert for the domain only — no www variant and no www redirect — and is idempotent (skips when an active installed cert already covers the domain). dryRun=true (default) plans without requesting a certificate.",
+        "Obtain and install a LetsEncrypt SSL certificate for a site's bare (non-www) domain via the v2 domain-record flow. Idempotent (skips when the domain record already has an active certificate). DNS must already point at the server. dryRun=true (default) plans without requesting a certificate.",
       arguments: z.object({
         server: z.number(),
         domain: z.string().min(1),
@@ -711,98 +660,68 @@ export const model = {
           domains: string[];
           dryRun: boolean;
         },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
-        const sleep = (ms: number) =>
-          new Promise<void>((r) => setTimeout(r, ms));
+        const client = forgeClient(context.globalArgs, context.signal);
+        const site = await findSite(client, args.server, args.domain);
 
-        // Resolve the site by domain on the given server.
-        const sites = (await forgeGet(
-          baseUrl,
-          apiToken,
-          `/servers/${args.server}/sites`,
-          context.signal,
-        ).then((p) => p.sites)) as ActualSite[] ?? [];
-        const site = sites.find(
-          (s) =>
-            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
+        // v2 hangs certificates off the site's domain records.
+        const domains = await client.listAll(
+          `/servers/${args.server}/sites/${site.id}/domains`,
         );
-        if (!site) {
-          throw new Error(`no site ${args.domain} on server ${args.server}`);
+        const record = domains.find(
+          (d) =>
+            String(d.name ?? "").trim().toLowerCase() ===
+              args.domain.trim().toLowerCase(),
+        );
+        if (!record) {
+          throw new Error(
+            `no domain record ${args.domain} on site ${site.id}`,
+          );
         }
 
-        // Non-www by design: the cert covers the bare domain only unless the
-        // caller explicitly overrides `domains`. No www.* entry is added and no
-        // redirect is created.
-        const certDomains = args.domains.length > 0
-          ? args.domains
-          : [args.domain];
+        const certsPath =
+          `/servers/${args.server}/sites/${site.id}/domains/${record.id}/certificates`;
 
-        type Cert = {
-          id: number;
-          domain: string;
-          active: boolean;
-          status: string;
-        };
-        const listCerts = async (): Promise<Cert[]> =>
-          (await forgeGet(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/certificates`,
-            context.signal,
-          ).then((p) => p.certificates)) as Cert[] ?? [];
+        const listCerts = () => client.listAll(certsPath);
+        const isInstalled = (c: Record<string, unknown>) =>
+          c.status === "installed" || c.active === true;
 
-        // Idempotency: an active, installed cert already covering the domain.
-        const covers = (c: Cert): boolean =>
-          c.domain.split(",").map((d) => d.trim()).includes(args.domain);
-        const existing = (await listCerts()).find(
-          (c) => c.active && c.status === "installed" && covers(c),
-        );
+        const existing = (await listCerts()).find(isInstalled);
 
         let status: z.infer<typeof SslResultSchema>["status"];
         let active = false;
-        let certificateId: number | undefined;
+        let certificateId: Id | undefined;
 
         if (existing) {
           status = "exists";
           active = true;
-          certificateId = existing.id;
+          certificateId = existing.id as Id;
         } else if (args.dryRun) {
           status = "would-install";
         } else {
-          const created = await forgePost(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/certificates/letsencrypt`,
-            { domains: certDomains },
-            context.signal,
-          );
-          const cert = (created.certificate ?? {}) as Partial<Cert>;
-          certificateId = cert.id;
+          const created = await client.post(certsPath, {
+            type: "letsencrypt",
+            enable: true,
+            letsencrypt: {},
+          });
+          certificateId = flatten((created.data ?? {}) as JsonApiItem).id as
+            | Id
+            | undefined;
 
           // LetsEncrypt issuance + install is async — poll until installed.
           status = "pending";
-          if (certificateId !== undefined) {
-            for (let i = 0; i < 40; i++) {
-              await sleep(5000);
-              const c = (await listCerts()).find((x) => x.id === certificateId);
-              if (c && c.status === "installed") {
-                active = c.active;
-                status = c.active ? "active" : "installed";
-                break;
-              }
+          for (let i = 0; i < 40; i++) {
+            await sleep(5000);
+            const cert = (await listCerts()).find((c) =>
+              certificateId !== undefined
+                ? c.id === certificateId
+                : isInstalled(c)
+            );
+            if (cert && isInstalled(cert)) {
+              active = true;
+              status = "active";
+              break;
             }
           }
         }
@@ -820,7 +739,7 @@ export const model = {
             server: args.server,
             domain: args.domain,
             siteId: site.id,
-            domains: certDomains,
+            domains: args.domains.length > 0 ? args.domains : [args.domain],
             status,
             active,
             certificateId,
@@ -845,51 +764,12 @@ export const model = {
           wait: boolean;
           dryRun: boolean;
         },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
-        const sleep = (ms: number) =>
-          new Promise<void>((r) => setTimeout(r, ms));
-
-        const sites = (await forgeGet(
-          baseUrl,
-          apiToken,
-          `/servers/${args.server}/sites`,
-          context.signal,
-        ).then((p) => p.sites)) as ActualSite[] ?? [];
-        const site = sites.find(
-          (s) =>
-            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
-        );
-        if (!site) {
-          throw new Error(`no site ${args.domain} on server ${args.server}`);
-        }
-
-        type Deployment = {
-          id: number;
-          status: string;
-          commit_hash?: string | null;
-        };
-        const latestDeployment = async (): Promise<Deployment | undefined> => {
-          const history = (await forgeGet(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/deployment-history`,
-            context.signal,
-          ).then((p) => p.deployments)) as Deployment[] ?? [];
-          return [...history].sort((a, b) => b.id - a.id)[0];
-        };
+        const client = forgeClient(context.globalArgs, context.signal);
+        const site = await findSite(client, args.server, args.domain);
+        const deploymentsPath =
+          `/servers/${args.server}/sites/${site.id}/deployments`;
 
         let status:
           | "would-deploy"
@@ -897,39 +777,43 @@ export const model = {
           | "deploying"
           | "finished"
           | "failed";
-        let deploymentId: number | undefined;
+        let deploymentId: Id | undefined;
         let commitHash: string | undefined;
         let detail: string | undefined;
 
         if (args.dryRun) {
           status = "would-deploy";
         } else {
-          await forgePost(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/deployment/deploy`,
-            {},
-            context.signal,
-          );
+          const created = await client.post(deploymentsPath, {});
+          const deployment = flatten((created.data ?? {}) as JsonApiItem);
+          deploymentId = deployment.id as Id | undefined;
           status = "triggered";
 
           if (args.wait) {
+            // v2 statuses: pending | queued | deploying | finished | failed |
+            // failed-build | cancelled.
             for (let i = 0; i < 60; i++) {
               await sleep(5000);
-              const d = await latestDeployment();
-              if (d) {
-                deploymentId = d.id;
-                commitHash = d.commit_hash ?? undefined;
-                if (d.status !== "deploying") {
-                  status = d.status === "finished" ? "finished" : "failed";
-                  if (status === "failed") {
-                    detail =
-                      "deploy reported failed — check the Forge deploy log";
-                  }
-                  break;
-                }
+              const current = deploymentId !== undefined
+                ? await client.getOne(`${deploymentsPath}/${deploymentId}`)
+                : (await client.listAll(deploymentsPath))[0];
+              if (!current) continue;
+
+              deploymentId = (current.id as Id | undefined) ?? deploymentId;
+              // v2 nests commit info: `commit: { hash, author, message, branch }`.
+              commitHash =
+                ((current.commit as { hash?: string | null } | null | undefined)
+                  ?.hash ?? undefined) ?? commitHash;
+              const s = String(current.status ?? "");
+              if (["pending", "queued", "deploying"].includes(s)) {
                 status = "deploying";
+                continue;
               }
+              status = s === "finished" ? "finished" : "failed";
+              if (status === "failed") {
+                detail = `deploy reported ${s} — check the Forge deploy log`;
+              }
+              break;
             }
           }
         }
@@ -965,49 +849,26 @@ export const model = {
       }),
       execute: async (
         args: { server: number; domain: string },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
+        const client = forgeClient(context.globalArgs, context.signal);
+        const site = await findSite(client, args.server, args.domain);
+        const deploymentsPath =
+          `/servers/${args.server}/sites/${site.id}/deployments`;
 
-        const sites = (await forgeGet(
-          baseUrl,
-          apiToken,
-          `/servers/${args.server}/sites`,
-          context.signal,
-        ).then((p) => p.sites)) as ActualSite[] ?? [];
-        const site = sites.find(
-          (s) =>
-            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
-        );
-        if (!site) {
-          throw new Error(`no site ${args.domain} on server ${args.server}`);
+        const deployments = await client.listAll(deploymentsPath);
+        const latest = deployments[0];
+
+        let log = "(no deployments yet)";
+        if (latest?.id !== undefined) {
+          const payload = await client.getOne(
+            `${deploymentsPath}/${latest.id}/log`,
+          );
+          log = String(
+            payload.content ?? payload.output ?? payload.log ??
+              JSON.stringify(payload),
+          );
         }
-
-        // The deploy-log endpoint returns text/plain, not JSON.
-        const res = await fetch(
-          `${baseUrl}/servers/${args.server}/sites/${site.id}/deployment/log`,
-          {
-            headers: {
-              "Authorization": `Bearer ${apiToken}`,
-              "Accept": "text/plain",
-            },
-            signal: context.signal,
-          },
-        );
-        const log = res.ok
-          ? await res.text()
-          : `(failed to fetch deploy log: ${res.status} ${res.statusText})`;
 
         context.logger.info("deployLog {domain}: {bytes} bytes", {
           domain: args.domain,
@@ -1044,43 +905,16 @@ export const model = {
           script: string;
           dryRun: boolean;
         },
-        context: {
-          globalArgs: GlobalArgs;
-          signal: AbortSignal;
-          logger: {
-            info: (msg: string, props?: Record<string, unknown>) => void;
-          };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-        },
+        context: MethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { apiToken, baseUrl } = context.globalArgs;
-
-        const sites = (await forgeGet(
-          baseUrl,
-          apiToken,
-          `/servers/${args.server}/sites`,
-          context.signal,
-        ).then((p) => p.sites)) as ActualSite[] ?? [];
-        const site = sites.find(
-          (s) =>
-            s.name.trim().toLowerCase() === args.domain.trim().toLowerCase(),
-        );
-        if (!site) {
-          throw new Error(`no site ${args.domain} on server ${args.server}`);
-        }
+        const client = forgeClient(context.globalArgs, context.signal);
+        const site = await findSite(client, args.server, args.domain);
 
         const status: "set" | "would-set" = args.dryRun ? "would-set" : "set";
         if (!args.dryRun) {
-          await forgePut(
-            baseUrl,
-            apiToken,
-            `/servers/${args.server}/sites/${site.id}/deployment/script`,
+          await client.put(
+            `/servers/${args.server}/sites/${site.id}/deployments/script`,
             { content: args.script },
-            context.signal,
           );
         }
 
